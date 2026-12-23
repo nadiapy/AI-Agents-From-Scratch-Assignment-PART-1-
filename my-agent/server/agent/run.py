@@ -1,29 +1,64 @@
-
-import os
-from pathlib import Path
-
 from dotenv import load_dotenv
 from google import genai
 
+from agent.execute_tool import execute_tool
 from agent.prompt import SYSTEM_PROMPT
+from agent.tools import TOOLS
 
-env_path = Path(__file__).resolve().parents[3] / ".env"
-load_dotenv(env_path)
-
-api_key = os.getenv("GEMINI_API_KEY")
-
-if not api_key:
-    raise ValueError("GEMINI_API_KEY is missing from .env")
 
 MODEL = "gemini-3.5-flash-lite"
+TOOL_DEFINITIONS = [tool.definition() for tool in TOOLS.values()]
+MAX_STEPS = 10
 
-client = genai.Client(api_key=api_key)
+load_dotenv("../.env")  # puts GEMINI_API_KEY in the environment
+
+client = genai.Client(
+    http_options={"timeout": 30_000, "retry_options": {"attempts": 2}}
+)
 
 
 def run_agent(user_message: str) -> str:
-    response = client.models.generate_content(
-        model=MODEL,
-        contents=f"{SYSTEM_PROMPT}\n\nUser: {user_message}",
-    )
+    history: list[dict] = [
+        {"type": "user_input", "content": [{"type": "text", "text": user_message}]}
+    ]
 
-    return response.text or ""
+    for _ in range(MAX_STEPS):
+        response = client.interactions.create(
+            model=MODEL,
+            system_instruction=SYSTEM_PROMPT,
+            input=history,
+            tools=TOOL_DEFINITIONS,
+            generation_config={"max_output_tokens": 16000},
+            store=False,
+        )
+
+        usage = response.usage
+        print(
+            f"[{response.status}, {usage.total_input_tokens} in, "
+            f"{usage.total_thought_tokens} thinking, "
+            f"{usage.total_output_tokens} out]",
+            flush=True,
+        )
+
+        tool_calls = [
+            step for step in (response.steps or []) if step.type == "function_call"
+        ]
+        if not tool_calls:
+            return response.output_text or ""
+
+        for step in response.steps:
+            history.append(step.model_dump(exclude_none=True))
+
+        for call in tool_calls:
+            output = execute_tool(call.name, call.arguments or {})
+            print(f"  tool {call.name}({call.arguments}) -> {output}", flush=True)
+            history.append(
+                {
+                    "type": "function_result",
+                    "call_id": call.id,
+                    "name": call.name,
+                    "result": output,
+                }
+            )
+
+    return "I ran out of steps while trying to answer that."

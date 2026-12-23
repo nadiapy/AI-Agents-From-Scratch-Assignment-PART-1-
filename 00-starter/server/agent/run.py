@@ -1,3 +1,27 @@
+import os
+from lmnr import Laminar, observe
+from dotenv import load_dotenv
+from google import genai
+
+from agent.prompt import SYSTEM_PROMPT
+from agent.execute_tool import execute_tool
+from agent.tools import TOOLS
+
+
+MODEL = "gemini-3.5-flash-lite"
+
+load_dotenv("../.env")  # puts GEMINI_API_KEY in the environment
+
+# Tracing setup
+if os.environ.get("LMNR_PROJECT_API_KEY"):
+    Laminar.initialize()
+# Reads the key from there. If the model is overloaded, try twice and then fail,
+# so the page shows an error instead of waiting forever. The timeout is in ms.
+client = genai.Client(
+    http_options={"timeout": 30_000, "retry_options": {"attempts": 2}}
+)
+
+@observe(span_type="LLM")
 def ask_model(steps: list[dict]):
     response = client.interactions.create(
         model=MODEL,
@@ -17,16 +41,22 @@ def ask_model(steps: list[dict]):
     )
     return response
 
-
+@observe()
 def run_agent(user_message: str) -> str:
+    # The conversation so far, as a list of steps. We send all of it each time,
+    # because with store=False the model keeps nothing between calls.
     steps = [{"type": "user_input", "content": [{"type": "text", "text": user_message}]}]
+
+    # 1. Send the message and the tools. The model answers, or asks for tools.
     response = ask_model(steps)
     calls = [step for step in response.steps if step.type == "function_call"]
     if not calls:
         return response.output_text or ""
 
+    # 2. Keep what the model said, including its tool requests...
     steps += [step.model_dump(mode="json", exclude_none=True) for step in response.steps]
 
+    # 3. ...then run each tool and add its result. call_id says which request it answers.
     for call in calls:
         result = execute_tool(call.name, call.arguments)
         print(f"  tool {call.name}({call.arguments}) -> {result}", flush=True)
@@ -34,5 +64,7 @@ def run_agent(user_message: str) -> str:
             {"type": "function_result", "call_id": call.id, "name": call.name, "result": result}
         )
 
+    # 4. Send everything back. Now the model can answer with the results.
+    # If it asks for another tool instead, we stop: lecture 4 adds a loop for that.
     response = ask_model(steps)
     return response.output_text or "I needed more than one round of tools to answer that."

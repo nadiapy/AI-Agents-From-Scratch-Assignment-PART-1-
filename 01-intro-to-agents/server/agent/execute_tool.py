@@ -10,9 +10,9 @@ def execute_tool(name: str, args: dict) -> str:
     if tool is None:
         return f"Unknown tool: {name}"
 
+        # A tool that fails must not crash the agent. We tell the model what went
+    # wrong instead, so it can try something else or explain it to the user.
     try:
-        checked_args = tool.args.model_validate(args)
-    except ValidationError as error:
-        return f"Invalid arguments for {name}: {error}"
-
-    return str(tool.execute(checked_args))
+        return str(tool.execute(checked_args))
+    except Exception as error:
+        return f"Error running {name}: {error}"
